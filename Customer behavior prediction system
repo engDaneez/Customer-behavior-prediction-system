@@ -1,0 +1,281 @@
+"""
+Al-Shaab University — Cybersecurity User Behavior Anomaly Detection (GUI)
+Author: Student Project
+Advisor: Dr. [Your Supervisor's Name]
+
+Description:
+This desktop application analyzes user behavior and predicts whether
+it is normal or suspicious using Machine Learning (Logistic Regression).
+
+Technologies:
+- Python 3.10+
+- PySide6 (for GUI)
+- scikit-learn, pandas, numpy, matplotlib
+
+How to Run:
+1. pip install PySide6 pandas scikit-learn matplotlib numpy
+2. python app.py
+"""
+
+import sys, os
+import numpy as np
+import pandas as pd
+from dataclasses import dataclass
+from typing import List, Optional
+
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import accuracy_score, precision_score, recall_score, roc_auc_score, confusion_matrix, RocCurveDisplay
+from sklearn.datasets import make_classification
+
+from PySide6.QtCore import Qt, QAbstractTableModel, QModelIndex
+from PySide6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+    QFileDialog, QMessageBox, QGroupBox, QFormLayout, QSpinBox,
+    QDoubleSpinBox, QComboBox, QPushButton, QLabel, QTabWidget, QTableView
+)
+from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
+from matplotlib.figure import Figure
+
+
+APP_NAME = "Al-Shaab University — Cybersecurity User Behavior Detection"
+
+
+# ------------------- Data Model -------------------
+class PandasModel(QAbstractTableModel):
+    def __init__(self, df: pd.DataFrame):
+        super().__init__()
+        self._df = df.copy()
+
+    def rowCount(self, parent=QModelIndex()):
+        return len(self._df)
+
+    def columnCount(self, parent=QModelIndex()):
+        return len(self._df.columns)
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid():
+            return None
+        if role == Qt.DisplayRole:
+            val = self._df.iat[index.row(), index.column()]
+            return f"{val:.4g}" if isinstance(val, float) else str(val)
+        return None
+
+    def headerData(self, section, orientation, role=Qt.DisplayRole):
+        if role == Qt.DisplayRole:
+            return str(self._df.columns[section]) if orientation == Qt.Horizontal else str(section)
+        return None
+
+    def set_dataframe(self, df: pd.DataFrame):
+        self.beginResetModel()
+        self._df = df.copy()
+        self.endResetModel()
+
+
+@dataclass
+class DatasetMeta:
+    numeric_cols: List[str]
+    categorical_cols: List[str]
+    target_col: str
+
+
+# ------------------- Main App -------------------
+class AnomalyApp(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(APP_NAME)
+        self.resize(1200, 750)
+        self.df = None
+        self.meta = None
+        self.pipeline = None
+
+        self._build_ui()
+        self._load_sample_data()
+        self._train_model()
+
+    # ------------------- UI -------------------
+    def _build_ui(self):
+        central = QWidget()
+        self.setCentralWidget(central)
+        layout = QHBoxLayout(central)
+
+        # Left: Form Inputs
+        left = QVBoxLayout()
+        info = QLabel("Al-Shaab University | Cybersecurity Lab\nUser Behavior Detection System")
+        info.setAlignment(Qt.AlignCenter)
+        info.setStyleSheet("font-weight:700;font-size:16px;color:#333;")
+        left.addWidget(info)
+
+        form = QFormLayout()
+        self.age = QSpinBox(); self.age.setRange(10, 100); self.age.setValue(25)
+        self.income = QDoubleSpinBox(); self.income.setRange(0, 20000); self.income.setValue(1200)
+        self.visits = QSpinBox(); self.visits.setRange(0, 100); self.visits.setValue(5)
+        self.time_on_site = QDoubleSpinBox(); self.time_on_site.setRange(0, 10000); self.time_on_site.setValue(20)
+        self.pages = QSpinBox(); self.pages.setRange(0, 500); self.pages.setValue(7)
+        self.discount = QComboBox(); self.discount.addItems(["0", "1"])
+        self.device = QComboBox(); self.device.addItems(["mobile", "desktop", "tablet"])
+        self.country = QComboBox(); self.country.addItems(["Iraq", "UAE", "KSA", "Other"])
+
+        form.addRow("Age", self.age)
+        form.addRow("Monthly Income", self.income)
+        form.addRow("Visits", self.visits)
+        form.addRow("Time on Site", self.time_on_site)
+        form.addRow("Pages Viewed", self.pages)
+        form.addRow("Used Discount", self.discount)
+        form.addRow("Device", self.device)
+        form.addRow("Country", self.country)
+
+        form_box = QGroupBox("Single Prediction Input")
+        form_box.setLayout(form)
+        left.addWidget(form_box)
+
+        predict_btn = QPushButton("Predict Behavior")
+        predict_btn.clicked.connect(self._predict_single)
+        left.addWidget(predict_btn)
+        left.addStretch(1)
+
+        # Right: Tabs
+        right = QVBoxLayout()
+        self.tabs = QTabWidget()
+
+        # Dashboard Tab
+        dash = QWidget()
+        dash_layout = QVBoxLayout(dash)
+
+        self.lbl_acc = QLabel("Accuracy: --%")
+        self.lbl_prec = QLabel("Precision: --%")
+        self.lbl_rec = QLabel("Recall: --%")
+        self.lbl_auc = QLabel("ROC AUC: --")
+        self.lbl_rate = QLabel("Positive Rate: --%")
+        for lbl in [self.lbl_acc, self.lbl_prec, self.lbl_rec, self.lbl_auc, self.lbl_rate]:
+            lbl.setStyleSheet("font-size:15px; font-weight:600; padding:4px;")
+            dash_layout.addWidget(lbl)
+
+        self.roc_canvas = FigureCanvasQTAgg(Figure(figsize=(5, 3)))
+        self.cm_canvas = FigureCanvasQTAgg(Figure(figsize=(5, 3)))
+        dash_layout.addWidget(self.roc_canvas)
+        dash_layout.addWidget(self.cm_canvas)
+        self.tabs.addTab(dash, "Dashboard")
+
+        # Data Tab
+        data_tab = QWidget()
+        data_layout = QVBoxLayout(data_tab)
+        self.table = QTableView()
+        self.model = PandasModel(pd.DataFrame())
+        self.table.setModel(self.model)
+        data_layout.addWidget(self.table)
+        self.tabs.addTab(data_tab, "Dataset")
+
+        right.addWidget(self.tabs)
+
+        layout.addLayout(left, 3)
+        layout.addLayout(right, 7)
+
+    # ------------------- Data -------------------
+    def _load_sample_data(self):
+        X, y = make_classification(
+            n_samples=1000, n_features=5, n_informative=4, n_redundant=1, random_state=42
+        )
+        df = pd.DataFrame(X, columns=["age", "income", "time_on_site", "pages", "visits"])
+        df["discount"] = np.random.randint(0, 2, size=len(df))
+        df["device"] = np.random.choice(["mobile", "desktop", "tablet"], size=len(df))
+        df["country"] = np.random.choice(["Iraq", "UAE", "KSA", "Other"], size=len(df))
+        df["target"] = y
+        self.df = df
+        self.meta = DatasetMeta(
+            numeric_cols=["age", "income", "time_on_site", "pages", "visits", "discount"],
+            categorical_cols=["device", "country"],
+            target_col="target"
+        )
+        self.model.set_dataframe(df)
+
+    # ------------------- Model -------------------
+    def _train_model(self):
+        X = self.df[self.meta.numeric_cols + self.meta.categorical_cols]
+        y = self.df[self.meta.target_col]
+        X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.25, random_state=1)
+        numeric = Pipeline([("scaler", StandardScaler())])
+        categorical = Pipeline([("onehot", OneHotEncoder(handle_unknown="ignore"))])
+        preprocessor = ColumnTransformer(
+            transformers=[
+                ("num", numeric, self.meta.numeric_cols),
+                ("cat", categorical, self.meta.categorical_cols),
+            ]
+        )
+        clf = LogisticRegression(max_iter=300)
+        pipe = Pipeline([("preprocess", preprocessor), ("clf", clf)])
+        pipe.fit(X_train, y_train)
+        y_pred = pipe.predict(X_test)
+        y_proba = pipe.predict_proba(X_test)[:, 1]
+
+        self.pipeline = pipe
+        acc = accuracy_score(y_test, y_pred)
+        prec = precision_score(y_test, y_pred)
+        rec = recall_score(y_test, y_pred)
+        auc = roc_auc_score(y_test, y_proba)
+        pos_rate = np.mean(y) * 100
+
+        self.lbl_acc.setText(f"Accuracy: {acc*100:.2f}%")
+        self.lbl_prec.setText(f"Precision: {prec*100:.2f}%")
+        self.lbl_rec.setText(f"Recall: {rec*100:.2f}%")
+        self.lbl_auc.setText(f"ROC AUC: {auc:.3f}")
+        self.lbl_rate.setText(f"Positive Rate: {pos_rate:.1f}%")
+
+        # ROC Plot
+        fig = self.roc_canvas.figure
+        fig.clear()
+        ax = fig.add_subplot(111)
+        RocCurveDisplay.from_predictions(y_test, y_proba, ax=ax)
+        ax.set_title("ROC Curve")
+        fig.tight_layout()
+        self.roc_canvas.draw()
+
+        # Confusion Matrix
+        fig2 = self.cm_canvas.figure
+        fig2.clear()
+        ax2 = fig2.add_subplot(111)
+        cm = confusion_matrix(y_test, y_pred)
+        im = ax2.imshow(cm, cmap="Blues")
+        for (i, j), v in np.ndenumerate(cm):
+            ax2.text(j, i, str(v), ha="center", va="center")
+        ax2.set_title("Confusion Matrix")
+        fig2.tight_layout()
+        self.cm_canvas.draw()
+
+    # ------------------- Single Prediction -------------------
+    def _predict_single(self):
+        if self.pipeline is None:
+            QMessageBox.warning(self, "Model", "Please train the model first.")
+            return
+
+        row = {
+            "age": self.age.value(),
+            "income": float(self.income.value()),
+            "visits": self.visits.value(),
+            "time_on_site": float(self.time_on_site.value()),
+            "pages": self.pages.value(),
+            "discount": int(self.discount.currentText()),
+            "device": self.device.currentText(),
+            "country": self.country.currentText(),
+        }
+
+        X_new = pd.DataFrame([row])
+        prob = float(self.pipeline.predict_proba(X_new)[0, 1])
+        pred = int(prob >= 0.5)
+        QMessageBox.information(
+            self,
+            "Prediction Result",
+            f"Suspicious Probability: {prob*100:.1f}%\nPrediction: {pred} (1 = Suspicious, 0 = Normal)"
+        )
+
+
+# ------------------- Run App -------------------
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    win = AnomalyApp()
+    win.show()
+    sys.exit(app.exec())
+
